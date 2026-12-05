@@ -1,0 +1,77 @@
+name: Verify hosted DEV20 Android build
+on:
+  push:
+    branches: [ci-dev20-hosted-build]
+    paths: ['.github/workflows/verify-dev20-hosted-build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wings-dev20-hosted-build
+  cancel-in-progress: false
+jobs:
+  source-build:
+    if: github.repository == 'shaterguy/wings-of-humanity' && github.ref == 'refs/heads/ci-dev20-hosted-build'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      SOURCE: 340c72bfb16122febc0983994b01a63bce51fc63
+      SOURCE_TREE: acba1b5eaf1c393cd01a3d77ecf11f9a59a607da
+    steps:
+      - name: Check out the exact source reviewed for DEV20 signing
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 340c72bfb16122febc0983994b01a63bce51fc63
+          persist-credentials: false
+      - name: Verify checked-out source and DEV candidate readiness
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          python3 tools/build/build_android.py --development-validation --check-ready
+      - name: Obtain and verify pinned official Godot engine and Android template
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          BASE='https://github.com/godotengine/godot-builds/releases/download/4.6.3-stable'
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$BASE/Godot_v4.6.3-stable_linux.arm64.zip" -o engine.zip
+          echo '90c70382eee1542904bf507b9bdc6e62a230ac73fd214bf3887a9e0a4d85aeed  engine.zip' | sha256sum -c -
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$BASE/Godot_v4.6.3-stable_export_templates.tpz" -o templates.tpz
+          echo '3fbe2c0e2dec9d537ab9ec97bcf8da91dcf23357fc51f67092dd068d839290a8  templates.tpz' | sha256sum -c -
+          unzip -p engine.zip 'Godot_v4.6.3-stable_linux.arm64' > godot
+          chmod 755 godot
+          unzip -p templates.tpz 'templates/android_debug.apk' > android_debug-4.6.3.apk
+          echo '5cd4cfc1a8fc23ed45be5f0a36a6cc279d15b50a40c6ef69c89276895441cd1d  android_debug-4.6.3.apk' | sha256sum -c -
+          test "$(./godot --headless --version)" = '4.6.3.stable.official.7d41c59c4'
+      - name: Build and independently recheck the development-validation APK without signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OUT="$RUNNER_TEMP/wings-dev20-unsigned.apk"
+          python3 tools/build/build_android.py --development-validation --godot "$RUNNER_TEMP/godot" --template "$RUNNER_TEMP/android_debug-4.6.3.apk" --output "$OUT" --timeout 850
+          python3 tools/build/verify_android.py "$OUT" --development-validation --template "$RUNNER_TEMP/android_debug-4.6.3.apk" > "$RUNNER_TEMP/wings-dev20-inspection.json"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          p = Path(os.environ['OUT'])
+          report = json.loads(p.with_suffix('.apk.build.json').read_text())
+          digest = hashlib.sha256(p.read_bytes()).hexdigest()
+          expected = {
+              'package': 'com.shaterguy.wingsofhumanity.dev',
+              'version_name': '0.1.0-dev20-candidate-native-pursuit-r6d',
+              'version_code': 20,
+              'source_sha256': 'fe9021907f7e0c748525db75d1c835d1a2a987a059c75a01958b1b0952b22b95',
+              'sha256': digest,
+              'signed': False,
+              'certificate_sha256': None,
+          }
+          for k, value in expected.items():
+              if report.get(k) != value:
+                  raise ValueError(f'Unverified build field: {k}')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fp:
+              fp.write(f"DEV20 validated on a GitHub-hosted runner. Source: `{os.environ['SOURCE']}`.\n\n")
+              fp.write(f"Package: `{report['package']}` / {report['version_name']} ({report['version_code']}).\n\n")
+              fp.write(f"Unsigned APK: {p.stat().st_size} bytes, SHA-256 `{digest}`.\n\n")
+              fp.write("DEV candidate only. No signing keys, device, installation, draft modification, new release or public APK publication were used. The existing reviewed GitHub signing workflow is unchanged.\n")
+          PY
