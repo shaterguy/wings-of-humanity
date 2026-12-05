@@ -1,0 +1,35 @@
+name: Verify ARM runner Android signing tools
+on:
+  push:
+    branches: [ci-dev20-hosted-build]
+    paths: ['.github/workflows/verify-dev20-arm-signer-tools.yml']
+permissions:
+  contents: read
+jobs:
+  tools:
+    if: github.repository_id == '1412897877' && github.actor_id == '108107617' && github.triggering_actor == 'shaterguy' && github.ref == 'refs/heads/ci-dev20-hosted-build'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - name: Validate official Build Tools 35 with no keys or APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-user-static libc6-amd64-cross
+          test -x /usr/bin/qemu-x86_64-static
+          test -f /usr/x86_64-linux-gnu/lib/ld-linux-x86-64.so.2
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors https://dl.google.com/android/repository/build-tools_r35_linux.zip -o android-build-tools.zip
+          test "$(stat -c %s android-build-tools.zip)" = 61958799
+          echo '2cfaa0bbb2336e9ec18ed3ecea84fa2e2af607bc  android-build-tools.zip' | sha1sum -c -
+          sha256sum android-build-tools.zip
+          unzip -q android-build-tools.zip
+          tool="$(find "$PWD" -mindepth 2 -maxdepth 2 -type f -name zipalign -print -quit)"
+          test -x "$tool"
+          test -f "${tool%/*}/lib/apksigner.jar"
+          printf 'toolchain probe' > fixture.txt
+          zip -q fixture.zip fixture.txt
+          /usr/bin/qemu-x86_64-static -L /usr/x86_64-linux-gnu "$tool" -P 16 4 fixture.zip aligned.zip
+          /usr/bin/qemu-x86_64-static -L /usr/x86_64-linux-gnu "$tool" -c -P 16 4 aligned.zip
+          java -jar "${tool%/*}/lib/apksigner.jar" version
