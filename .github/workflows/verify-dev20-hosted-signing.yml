@@ -1,0 +1,240 @@
+name: Verify exact DEV20 GitHub build and existing release identity
+on:
+  push:
+    branches: [ci-dev20-hosted-build]
+    paths: ['.github/workflows/verify-dev20-hosted-signing.yml']
+permissions:
+  contents: read
+concurrency:
+  group: wings-dev20-hosted-signing-proof
+  cancel-in-progress: false
+env:
+  SOURCE_COMMIT: 340c72bfb16122febc0983994b01a63bce51fc63
+  SOURCE_TREE: acba1b5eaf1c393cd01a3d77ecf11f9a59a607da
+  SOURCE_SHA256: fe9021907f7e0c748525db75d1c835d1a2a987a059c75a01958b1b0952b22b95
+  TEMPLATE_SHA256: 5cd4cfc1a8fc23ed45be5f0a36a6cc279d15b50a40c6ef69c89276895441cd1d
+  EXPECTED_CERT_SHA256: 0ea1f152a801330f69ca0301a638de283e665c814535b54f407b1974c6bd2ae0
+  IDENTITY_ID: wings-of-humanity-github-dev-20261012
+jobs:
+  dev20-proof:
+    if: >-
+      github.repository == 'shaterguy/wings-of-humanity' &&
+      github.repository_id == '1412897877' &&
+      github.event_name == 'push' &&
+      github.actor_id == '108107617' &&
+      github.triggering_actor == 'shaterguy' &&
+      github.ref == 'refs/heads/ci-dev20-hosted-build' &&
+      github.workflow_ref == 'shaterguy/wings-of-humanity/.github/workflows/verify-dev20-hosted-signing.yml@refs/heads/ci-dev20-hosted-build' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - name: Prepare pinned source and tools before any signing secret is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d /var/tmp/wings-dev20.XXXXXXXX)"
+          chmod 0755 "$root"
+          echo "WINGS_RUN_ROOT=$root" >> "$GITHUB_ENV"
+          mkdir "$root/source" "$root/tools"
+          git init --quiet --bare "$root/source.git"
+          git -C "$root/source.git" fetch --no-tags --depth=1 --quiet https://github.com/shaterguy/wings-of-humanity.git "$SOURCE_COMMIT"
+          test "$(git -C "$root/source.git" rev-parse FETCH_HEAD)" = "$SOURCE_COMMIT"
+          test "$(git -C "$root/source.git" rev-parse 'FETCH_HEAD^{tree}')" = "$SOURCE_TREE"
+          git -C "$root/source.git" archive --format=tar "$SOURCE_COMMIT" | tar -xf - -C "$root/source"
+          cd "$root/tools"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-user-static libc6-amd64-cross libgcc-s1-amd64-cross libstdc++6-amd64-cross
+          base='https://github.com/godotengine/godot-builds/releases/download/4.6.3-stable'
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$base/Godot_v4.6.3-stable_linux.arm64.zip" -o engine.zip
+          echo '90c70382eee1542904bf507b9bdc6e62a230ac73fd214bf3887a9e0a4d85aeed  engine.zip' | sha256sum -c -
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$base/Godot_v4.6.3-stable_export_templates.tpz" -o templates.tpz
+          echo '3fbe2c0e2dec9d537ab9ec97bcf8da91dcf23357fc51f67092dd068d839290a8  templates.tpz' | sha256sum -c -
+          unzip -p engine.zip 'Godot_v4.6.3-stable_linux.arm64' > godot
+          chmod 0755 godot
+          unzip -p templates.tpz 'templates/android_debug.apk' > android_debug-4.6.3.apk
+          echo "$TEMPLATE_SHA256  android_debug-4.6.3.apk" | sha256sum -c -
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors https://dl.google.com/android/repository/build-tools_r35_linux.zip -o android-build-tools.zip
+          echo 'bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88  android-build-tools.zip' | sha256sum -c -
+          unzip -q android-build-tools.zip -d android
+          test -x "$PWD/android/android-15/zipalign"
+          test -f "$PWD/android/android-15/lib/apksigner.jar"
+          cat > "$PWD/zipalign-arm-wrapper" <<'ZIPALIGN'
+          #!/bin/bash
+          set -eu
+          exec /usr/bin/qemu-x86_64-static -L /usr/x86_64-linux-gnu "$(dirname "$0")/android/android-15/zipalign" "$@"
+          ZIPALIGN
+          chmod 0755 "$PWD/zipalign-arm-wrapper"
+          echo "JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")" >> "$GITHUB_ENV"
+      - name: Build and verify the exact unsigned DEV APK as a network-isolated temporary user
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$WINGS_RUN_ROOT"
+          sudo -n install -d -m 0700 -o nobody -g nogroup "$root/build"
+          sandbox=(sudo -n /usr/bin/unshare --net --pid --fork --kill-child /usr/sbin/runuser -u nobody -- /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/build" TMPDIR="$root/build" PYTHONDONTWRITEBYTECODE=1)
+          "${sandbox[@]}" python3 "$root/source/tools/build/build_android.py" --development-validation --check-ready
+          "${sandbox[@]}" python3 "$root/source/tools/build/build_android.py" --development-validation --godot "$root/tools/godot" --template "$root/tools/android_debug-4.6.3.apk" --output "$root/build/wings-unsigned.apk" --timeout 850
+          "${sandbox[@]}" python3 "$root/source/tools/build/verify_android.py" "$root/build/wings-unsigned.apk" --development-validation --template "$root/tools/android_debug-4.6.3.apk" > "$root/verified.json"
+          mkdir -m 0700 "$root/input"
+          sudo -n install -m 0600 -o "$USER" -g "$(id -gn)" "$root/build/wings-unsigned.apk" "$root/input/unsigned.apk"
+          sudo -n install -m 0600 -o "$USER" -g "$(id -gn)" "$root/build/wings-unsigned.apk.build.json" "$root/input/build.json"
+          sudo -n rm -rf -- "$root/build"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          d = Path(os.environ['WINGS_RUN_ROOT'])
+          original = json.loads((d/'input/build.json').read_text())
+          verify = json.loads((d/'verified.json').read_text())
+          expected = {'package':'com.shaterguy.wingsofhumanity.dev', 'version_name':'0.1.0-dev20-candidate-native-pursuit-r6d', 'version_code':20, 'abi':'arm64-v8a', 'development_only':True, 'final_export_allowed':False}
+          assert all(original.get(k)==v and verify.get(k)==v for k,v in expected.items()), 'DEV manifest verification mismatch'
+          assert original['source_sha256']==os.environ['SOURCE_SHA256'] and original['template_sha256']==os.environ['TEMPLATE_SHA256']
+          assert original['signed'] is False and original['certificate_sha256'] is None
+          assert original['sha256']==hashlib.sha256((d/'input/unsigned.apk').read_bytes()).hexdigest()
+          PY
+      - name: Sign the just-built APK with the existing key and verify only public metadata
+        shell: bash
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SHIGAN_DEV_KEYSTORE_B64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SHIGAN_DEV_KEYSTORE_PASSWORD }}
+          PYTHONDONTWRITEBYTECODE: 1
+        run: |
+          set +x
+          set -euo pipefail
+          ulimit -c 0
+          umask 077
+          root="$WINGS_RUN_ROOT"
+          export SIGNING_DIR
+          SIGNING_DIR="$(mktemp -d "$RUNNER_TEMP/wings-private.XXXXXXXX")"
+          trap 'rm -rf -- "$SIGNING_DIR"' EXIT
+          python3 - <<'PY'
+          import base64, binascii, os
+          from pathlib import Path
+          directory = Path(os.environ['SIGNING_DIR'])
+          encoded = os.environ.get('SIGNING_KEYSTORE_B64', '')
+          password = os.environ.get('SIGNING_STORE_PASSWORD', '')
+          if not encoded or not password or len(encoded.encode()) > 49152 or '\n' in password or '\r' in password:
+              raise SystemExit('Existing signing material is missing or invalid')
+          try:
+              key_bytes = base64.b64decode(''.join(encoded.split()), validate=True)
+          except (ValueError, binascii.Error):
+              raise SystemExit('Existing keystore encoding is invalid') from None
+          if not key_bytes:
+              raise SystemExit('Existing keystore is empty')
+          (directory/'key.store').write_bytes(key_bytes)
+          (directory/'password').write_text(password, encoding='utf-8')
+          PY
+          unset SIGNING_KEYSTORE_B64 SIGNING_STORE_PASSWORD
+          export KEYSTORE_PATH="$SIGNING_DIR/key.store" KEYSTORE_PASSWORD_FILE="$SIGNING_DIR/password" KEY_PASSWORD_FILE="$SIGNING_DIR/password"
+          export ZIPALIGN="$root/tools/zipalign-arm-wrapper" APKSIGNER="$root/tools/android/android-15/lib/apksigner.jar"
+          cd "$root"
+          cat > "$SIGNING_DIR/ReadSigningPublicIdentity.java" <<'JAVA'
+          import java.io.File;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.security.KeyStore;
+          import java.security.MessageDigest;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Base64;
+          import java.util.HexFormat;
+          import java.util.Locale;
+          
+          class ReadSigningPublicIdentity {
+              static String[] inspect(KeyStore store) throws Exception {
+                  String type = store.getType().toUpperCase(Locale.ROOT);
+                  if (!type.equals("PKCS12") && !type.equals("JKS")) throw new Exception();
+                  var keys = new ArrayList<String>();
+                  var aliases = store.aliases();
+                  while (aliases.hasMoreElements()) {
+                      String alias = aliases.nextElement();
+                      if (store.entryInstanceOf(alias, KeyStore.PrivateKeyEntry.class)) keys.add(alias);
+                  }
+                  if (keys.size() != 1) throw new Exception();
+                  String alias = keys.get(0);
+                  if (alias.isBlank() || alias.chars().anyMatch(c -> c < 32 || c == 127)) throw new Exception();
+                  byte[] certificate = store.getCertificate(alias).getEncoded();
+                  String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(certificate));
+                  return new String[]{type, Base64.getEncoder().encodeToString(alias.getBytes(StandardCharsets.UTF_8)), digest};
+              }
+              public static void main(String[] args) {
+                  char[] password = null;
+                  try {
+                      password = Files.readString(Path.of(args[1]), StandardCharsets.UTF_8).toCharArray();
+                      KeyStore store = KeyStore.getInstance(new File(args[0]), password);
+                      for (String field : inspect(store)) System.out.println(field);
+                  } catch (Exception ignored) {
+                      System.err.println("Public signing identity unavailable: require one private-key entry in a supported keystore");
+                      System.exit(2);
+                  } finally {
+                      if (password != null) Arrays.fill(password, '\0');
+                  }
+              }
+          }
+          JAVA
+          python3 - <<'PY'
+          import base64, json, os, re, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('source/tools/build').resolve()))
+          import sign_android as signer
+          folder = Path(os.environ['SIGNING_DIR'])
+          env = dict(os.environ)
+          tool_env = {k: env[k] for k in ('PATH', 'JAVA_HOME', 'HOME', 'TEMP', 'TMP', 'TMPDIR', 'LANG') if k in env}
+          try:
+              fields = signer.run_tool([signer.jdk_tool('java', env), str(folder/'ReadSigningPublicIdentity.java'),
+                                       str(folder/'key.store'), str(folder/'password')], 'public identity discovery', tool_env).splitlines()
+              if len(fields) != 3 or fields[0] not in ('JKS', 'PKCS12') or not re.fullmatch('[0-9a-f]{64}', fields[2]) or fields[2] != env['EXPECTED_CERT_SHA256']:
+                  raise ValueError()
+              alias = base64.b64decode(fields[1], validate=True).decode('utf-8')
+              if not alias.strip() or any(ord(c) < 32 or ord(c) == 127 for c in alias):
+                  raise ValueError()
+              public = {'schema_version': 1, 'policy': 'github-new-dev',
+                        'repository': 'shaterguy/wings-of-humanity', 'package': 'com.shaterguy.wingsofhumanity.dev',
+                        'identity_id': env['IDENTITY_ID'], 'key_alias': alias,
+                        'keystore_type': fields[0], 'certificate_sha256': fields[2]}
+              with Path('source/docs/build/github-dev-signer-public.json').open('x', encoding='utf-8') as handle:
+                  json.dump(public, handle)
+              signer.resolve_signing_identity(env, github_new_dev=True, development_validation=True)
+          except Exception:
+              raise SystemExit('Existing DEV signing certificate verification failed') from None
+          PY
+          input_sha="$(sha256sum "$root/input/unsigned.apk" | cut -d' ' -f1)"
+          python3 "$root/source/tools/build/sign_android.py" --github-new-dev --development-validation --verified-input-only \
+            --input "$root/input/unsigned.apk" --output "$SIGNING_DIR/signed.apk" \
+            --expected-input-sha256 "$input_sha" --expected-source-sha256 "$SOURCE_SHA256" > "$SIGNING_DIR/signer-output.txt"
+          rm -f -- "$KEYSTORE_PATH" "$KEYSTORE_PASSWORD_FILE"
+          "$JAVA_HOME/bin/java" -jar "$APKSIGNER" verify --verbose --print-certs "$SIGNING_DIR/signed.apk" > "$SIGNING_DIR/verify.txt"
+          grep -Fxq 'Number of signers: 1' "$SIGNING_DIR/verify.txt"
+          grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$SIGNING_DIR/verify.txt"
+          grep -Fxq "Signer #1 certificate SHA-256 digest: $EXPECTED_CERT_SHA256" "$SIGNING_DIR/verify.txt"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          d, temp = Path(os.environ['WINGS_RUN_ROOT']), Path(os.environ['SIGNING_DIR'])
+          inp = hashlib.sha256((d/'input/unsigned.apk').read_bytes()).hexdigest()
+          out = hashlib.sha256((temp/'signed.apk').read_bytes()).hexdigest()
+          r = json.loads((temp/'signed.apk.signing.json').read_text())
+          assert r['input_sha256']==inp and r['output_sha256']==out and r['source_sha256']==os.environ['SOURCE_SHA256']
+          assert r['certificate_sha256']==os.environ['EXPECTED_CERT_SHA256'] and r['payload_identity']=='matched'
+          assert r['package']=={'package':'com.shaterguy.wingsofhumanity.dev','version_name':'0.1.0-dev20-candidate-native-pursuit-r6d','version_code':20,'abi':'arm64-v8a'}
+          assert r['development_only'] and r['final_export_allowed'] is False
+          summary = {
+            'input_sha256': inp, 'output_sha256': out, 'cert_sha256': r['certificate_sha256'],
+            'source_commit': os.environ['SOURCE_COMMIT'], 'source_tree': os.environ['SOURCE_TREE'],
+            'source_sha256': r['source_sha256'], 'package': r['package'], 'single_signer': True,
+            'signature_v2': True, 'payload_identity': r['payload_identity'], 'development_only': True,
+            'apk_uploaded_or_published': False,
+          }
+          print('DEV20_GITHUB_BUILD_SIGN_PROOF '+json.dumps(summary, sort_keys=True))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as handle:
+              handle.write('GitHub-hosted DEV20 build/sign proof. No APK was uploaded or published.\n\n```json\n'+json.dumps(summary,indent=2)+'\n```\n')
+          PY
+      - name: Remove the temporary build and verification files
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${WINGS_RUN_ROOT:-}" =~ ^/var/tmp/wings-dev20\.[a-zA-Z0-9]{8}$ ]]; then
+            sudo -n rm -rf -- "$WINGS_RUN_ROOT"
+          fi
