@@ -17,13 +17,13 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           sudo -n apt-get update -qq
-          sudo -n apt-get install -y --no-install-recommends qemu-user-static libc6-amd64-cross
+          sudo -n apt-get install -y --no-install-recommends qemu-user-static libc6-amd64-cross libgcc-s1-amd64-cross libstdc++6-amd64-cross
           test -x /usr/bin/qemu-x86_64-static
           test -f /usr/x86_64-linux-gnu/lib/ld-linux-x86-64.so.2
           curl --fail --silent --show-error --location --retry 3 --retry-all-errors https://dl.google.com/android/repository/build-tools_r35_linux.zip -o android-build-tools.zip
           test "$(stat -c %s android-build-tools.zip)" = 61958799
           echo '2cfaa0bbb2336e9ec18ed3ecea84fa2e2af607bc  android-build-tools.zip' | sha1sum -c -
-          sha256sum android-build-tools.zip
+          echo 'bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88  android-build-tools.zip' | sha256sum -c -
           unzip -q android-build-tools.zip
           tool="$(find "$PWD" -mindepth 2 -maxdepth 2 -type f -name zipalign -print -quit)"
           test -x "$tool"
