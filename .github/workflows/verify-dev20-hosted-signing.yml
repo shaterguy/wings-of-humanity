@@ -71,6 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           root="$WINGS_RUN_ROOT"
+          cd "$root/source"
           sudo -n install -d -m 0700 -o nobody -g nogroup "$root/build"
           sandbox=(sudo -n /usr/bin/unshare --net --pid --fork --kill-child /usr/sbin/runuser -u nobody -- /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/build" TMPDIR="$root/build" PYTHONDONTWRITEBYTECODE=1)
           "${sandbox[@]}" python3 "$root/source/tools/build/build_android.py" --development-validation --check-ready
